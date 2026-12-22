@@ -35,4 +35,4 @@ A note can be up to 10 minutes or 20 MB. `NOTES_PER_VISITOR_HOUR` (default 20) a
 (default 200) cap usage. The counts reset when the server restarts.
 
 Set `PROXY_HOPS` to the `proxy_hops` number that `/health` shows on the deployed site, so that visitors are
-counted by an address they can't fake.
+counted by an address they can't fake. `/health` then shows your own public address as `you`.

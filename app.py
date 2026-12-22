@@ -152,7 +152,7 @@ def create_note(request: Request, audio: UploadFile = File(...), names: str = Fo
 
 @app.get("/health")
 def health(request: Request):
-    return {"ok": True, "proxy_hops": len(forwarded(request))}
+    return {"ok": True, "proxy_hops": len(forwarded(request)), "you": visitor_of(request)}
 
 
 @app.get("/settings")
