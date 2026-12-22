@@ -171,15 +171,24 @@ class Tests(unittest.TestCase):
             self.assertEqual(self.send_pieces(wav(30))[0][:2], [200, 413])
         self.assertEqual(self.files(), self.before)
 
-    def test_abandoned_pieces_are_deleted(self):
+    def test_abandoned_pieces_are_deleted_and_active_ones_are_not(self):
         up = server.Uploads()
-        for i in range(5):
-            up.add(i, 0, b"x", "same visitor")
-        self.assertEqual(len(up.items), 2)
-        for v in up.items.values():
-            v["touched"] -= up.IDLE + 1
-        up.sweep()
-        self.assertEqual(self.files(), self.before)
+        for i in range(3):
+            up.add(i, 0, b"x", "same network")
+        with self.assertRaises(server.HTTPException):
+            up.add(3, 0, b"x", "same network")
+        self.assertEqual(list(up.items), [0, 1, 2])
+        up.items[0]["touched"] -= up.IDLE + 1
+        up.items[1]["started"] -= up.LIFETIME + 1
+        up.add(3, 0, b"x", "same network")
+        self.assertEqual(list(up.items), [2, 3])
+        for bad in ((2, 1, b""), (2, 64, b"x")):
+            with self.assertRaises(server.HTTPException):
+                up.add(*bad, "same network")
+        with patch.object(Path, "open", side_effect=OSError), self.assertRaises(server.HTTPException):
+            up.add(2, 1, b"x", "same network")
+        up.take(3).unlink()
+        self.assertEqual((up.items, self.files()), ({}, self.before))
 
     def test_slow_notes_keep_the_connection_alive(self):
         def slow(*a):

@@ -107,34 +107,42 @@ def visitor_of(request):
 
 class Uploads:
     """Recordings that arrive in pieces, because the host's proxy refuses requests over 1 MB."""
-    IDLE, OPEN, PER_VISITOR = 300, 8, 2
+    IDLE, LIFETIME, OPEN, PER_VISITOR, PIECES = 180, 900, 8, 3, 64
 
     def __init__(self):
-        self.lock, self.items = threading.Lock(), {}
+        self.lock, self.items, self.sweeper = threading.Lock(), {}, None
 
     def add(self, key, index, data, visitor):
+        if not data or index >= self.PIECES:
+            raise HTTPException(400, "The upload can't be read. Try again.")
         with self.lock:
+            self._expire()
             if index == 0 and key not in self.items:
-                mine = [k for k, v in self.items.items() if v["visitor"] == visitor]
-                if len(mine) >= self.PER_VISITOR:
-                    self._drop(mine[0])
-                if len(self.items) >= self.OPEN:
-                    raise HTTPException(503, "The service is busy. Wait a moment, then try again.")
+                # Never drop someone else's active upload: people on one network share an address.
+                if (len(self.items) >= self.OPEN
+                        or sum(v["visitor"] == visitor for v in self.items.values()) >= self.PER_VISITOR):
+                    raise HTTPException(503, "The service is busy. Wait a minute, then try again.")
                 fd, name = tempfile.mkstemp(prefix="note-")
                 os.close(fd)
-                self.items[key] = {"path": Path(name), "size": 0, "next": 0, "visitor": visitor}
+                now = time.time()
+                self.items[key] = {"path": Path(name), "size": 0, "next": 0, "visitor": visitor,
+                                   "started": now, "touched": now}
+                if not self.sweeper:
+                    self.sweeper = threading.Thread(target=self._sweep_forever, daemon=True)
+                    self.sweeper.start()
             item = self.items.get(key)
             if not item or index != item["next"]:
                 raise HTTPException(409, "The upload was interrupted. Try again.")
             if item["size"] + len(data) > MAX_BYTES:
                 self._drop(key)
                 raise HTTPException(413, TOO_BIG)
-            with item["path"].open("ab") as f:
-                f.write(data)
+            try:
+                with item["path"].open("ab") as f:
+                    f.write(data)
+            except OSError:
+                self._drop(key)
+                raise HTTPException(503, "The service is busy. Wait a minute, then try again.")
             item.update(size=item["size"] + len(data), next=index + 1, touched=time.time())
-        timer = threading.Timer(self.IDLE + 1, self.sweep)
-        timer.daemon = True
-        timer.start()
 
     def take(self, key):
         """Hand over the finished file; the caller deletes it."""
@@ -144,10 +152,17 @@ class Uploads:
             raise HTTPException(409, "The upload was interrupted. Try again.")
         return item["path"]
 
-    def sweep(self):
-        with self.lock:
-            for key in [k for k, v in self.items.items() if v["touched"] < time.time() - self.IDLE]:
-                self._drop(key)
+    def _sweep_forever(self):
+        while True:
+            time.sleep(15)
+            with self.lock:
+                self._expire()
+
+    def _expire(self):
+        now = time.time()
+        for key in [k for k, v in self.items.items()
+                    if v["touched"] < now - self.IDLE or v["started"] < now - self.LIFETIME]:
+            self._drop(key)
 
     def _drop(self, key):
         self.items.pop(key)["path"].unlink(missing_ok=True)
