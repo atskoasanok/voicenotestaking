@@ -27,6 +27,8 @@ EXTENSIONS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm", ".mp4", ".aac"}
 # Anyone can open the site and every note is billed to the owner's key, so use is capped.
 PER_VISITOR_HOUR = int(os.getenv("NOTES_PER_VISITOR_HOUR", "20"))
 PER_DAY = int(os.getenv("NOTES_PER_DAY", "200"))
+# How many addresses the host's own proxies add to X-Forwarded-For. /health reports the number to set here.
+PROXY_HOPS = int(os.getenv("PROXY_HOPS", "0"))
 
 logging.basicConfig(level=logging.INFO)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -63,7 +65,8 @@ limiter = Limiter()
 async def guard(request: Request, call_next):
     if request.method == "POST":
         length = request.headers.get("content-length", "")
-        if not length.isdigit():
+        # A chunked body ignores its declared length, so it could get past the size limit.
+        if not length.isdigit() or "transfer-encoding" in request.headers:
             return JSONResponse({"detail": "The upload has no size."}, 411)
         if int(length) > MAX_BYTES + 200_000:
             return JSONResponse({"detail": "That file is over 20 MB. Try a shorter or compressed recording."}, 413)
@@ -88,9 +91,14 @@ def read_names(value):
     return names
 
 
+def forwarded(request):
+    return [a.strip() for a in ",".join(request.headers.getlist("x-forwarded-for")).split(",") if a.strip()]
+
+
 def visitor_of(request):
-    # The proxy's header can be forged, so the daily cap is the real limit on spending.
-    return request.headers.get("x-forwarded-for", "").split(",")[0].strip() or request.client.host
+    # Visitors can invent the entries on the left; only the last PROXY_HOPS come from the host's proxies.
+    chain = forwarded(request)
+    return chain[-PROXY_HOPS] if 0 < PROXY_HOPS <= len(chain) else request.client.host
 
 
 @app.post("/api/notes")
@@ -107,7 +115,11 @@ def create_note(request: Request, audio: UploadFile = File(...), names: str = Fo
         raise HTTPException(503, "The service is busy. Wait a moment, then try again.")
     try:
         with tempfile.NamedTemporaryFile(prefix="note-", suffix=ext) as f:
+            size = 0
             while chunk := audio.file.read(1 << 20):
+                size += len(chunk)
+                if size > MAX_BYTES:
+                    raise HTTPException(413, "That file is over 20 MB. Try a shorter or compressed recording.")
                 f.write(chunk)
             f.flush()
             path = Path(f.name)
@@ -139,8 +151,8 @@ def create_note(request: Request, audio: UploadFile = File(...), names: str = Fo
 
 
 @app.get("/health")
-def health():
-    return {"ok": True}
+def health(request: Request):
+    return {"ok": True, "proxy_hops": len(forwarded(request))}
 
 
 @app.get("/settings")

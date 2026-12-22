@@ -120,6 +120,27 @@ class Tests(unittest.TestCase):
                 "text": str(len(b"".join(body)) == length > len(wav(20)))}
             self.assertEqual(speech.upload_engine("/x")(Path(f.name), KEY, None, ["李蕾蕾"])[0], "True")
 
+    def test_chained_names_cannot_blow_up_the_text(self):
+        chain = [(chr(0x4e00 + i), chr(0x4e01 + i) * 2) for i in range(300)]
+        self.assertEqual(speech.apply_names("\u4e00", chain), "\u4e01\u4e01")
+        self.assertEqual(speech.apply_names("a" * 5000, [("a" * 5, "b" * 80)]), "a" * 5000)
+        self.assertEqual(speech.apply_names("好" * 5000, [("好", "b" * 80)]), "好" * 5000)
+        self.assertEqual(speech.apply_names("Ann met Anna", [("Ann", "Anna")]), "Anna met Anna")
+
+    def test_chunked_and_oversized_uploads_are_refused(self):
+        r = self.web.post("/api/notes", content=wav(), headers={"transfer-encoding": "chunked"})
+        self.assertEqual(r.status_code, 411)
+        with patch.object(server, "MAX_BYTES", 1000):
+            self.assertEqual(self.post(wav(2)).status_code, 413)
+
+    def test_invented_addresses_do_not_reset_the_visitor_limit(self):
+        with patch.object(server, "PER_VISITOR_HOUR", 2), patch.object(server, "PROXY_HOPS", 2):
+            def send(chain):
+                return self.web.post("/api/notes", files={"audio": ("a.wav", wav())}, data={"names": "[]"},
+                                     headers={"x-forwarded-for": chain}).status_code
+            self.assertEqual([send(f"9.9.9.{i}, 1.1.1.1, 7.7.7.7") for i in range(3)], [200, 200, 429])
+            self.assertEqual(send("9.9.9.1, 2.2.2.2, 7.7.7.7"), 200)
+
 
 if __name__ == "__main__":
     unittest.main()

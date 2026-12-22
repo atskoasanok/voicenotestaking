@@ -35,14 +35,20 @@ WORD_CHARS = "0-9A-Za-z_\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff"
 
 
 def apply_names(text, names):
-    for heard, correct in names:
+    """Correct every name in one pass. Replaced text is never rescanned: chained rows could double it each time."""
+    patterns, corrections = [], []
+    for heard, correct in sorted(names, key=lambda n: -len(n[0])):
         # When the correction extends the heard word (Ann -> Anna), don't apply it twice.
         done = "(?!" + re.escape(correct[len(heard):]) + ")" if correct.startswith(heard) and correct != heard else ""
         # Whole-word matching only where words are spaced; Chinese or Japanese names match anywhere.
         before = f"(?<![{WORD_CHARS}])" if re.match(f"[{WORD_CHARS}]", heard[0]) else ""
         after = f"(?![{WORD_CHARS}])" if re.match(f"[{WORD_CHARS}]", heard[-1]) else ""
-        text = re.sub(before + re.escape(heard) + done + after, lambda m: correct, text)
-    return text
+        patterns.append(f"({before}{re.escape(heard)}{done}{after})")
+        corrections.append(correct)
+    if not patterns:
+        return text
+    fixed = re.sub("|".join(patterns), lambda m: corrections[m.lastindex - 1], text)
+    return fixed if len(fixed) <= 4 * len(text) + 1000 else text
 
 
 class BadAudio(Exception):
