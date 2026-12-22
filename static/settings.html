@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Settings · VoiceNotesTaking</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="/">VoiceNotesTaking</a>
+    <nav><a href="/">Back to recording</a></nav>
+  </header>
+  <main>
+    <h1>Settings</h1>
+    <section>
+      <h2><label for="names">Names and terms</label></h2>
+      <p>One per line. Write how it gets misheard, an equals sign, then the right spelling. A name on its own also works. You can paste a table from a names.md file.</p>
+      <textarea id="names" rows="12" spellcheck="false" placeholder="李雷雷 = 李蕾蕾&#10;Jon Smyth = John Smith&#10;PostgreSQL"></textarea>
+      <div class="actions">
+        <button id="save-names" class="button primary" type="button">Save list</button>
+        <p id="names-status" role="status"></p>
+      </div>
+      <p class="hint">The list stays in this browser. It is sent with each recording so the names can be corrected.</p>
+    </section>
+    <section>
+      <h2>Saved notes</h2>
+      <p id="pairs-count"></p>
+      <div class="actions">
+        <button id="download" class="button" type="button">Download</button>
+        <button id="delete" class="button danger" type="button">Delete all</button>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="settings.js"></script>
+</body>
+</html>

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VoiceNotesTaking</title>
+  <meta name="description" content="Record or upload a voice memo and get tidy text that still sounds like you.">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="/">VoiceNotesTaking</a>
+    <nav><a href="/settings">Settings</a></nav>
+  </header>
+  <main>
+    <h1>Say it. Get it back tidy, still in your words.</h1>
+
+    <section class="recorder" aria-label="Recording">
+      <button id="record" class="record" type="button"><span class="dot" aria-hidden="true"></span><span id="record-label">Record</span></button>
+      <canvas id="meter" width="600" height="96" aria-hidden="true"></canvas>
+      <output id="timer">0:00</output>
+      <label class="button upload">Upload audio<input id="file" type="file" accept="audio/*,.wav,.mp3,.m4a,.mp4,.flac,.ogg,.webm,.aac"></label>
+    </section>
+    <p class="hint">Up to 10 minutes or 20 MB.</p>
+
+    <p id="status" class="status" role="status"></p>
+    <button id="retry" class="button" type="button" hidden>Try again</button>
+
+    <section id="result" hidden>
+      <label for="output">Cleaned-up text</label>
+      <div class="output-row">
+        <textarea id="output" rows="9" spellcheck="false"></textarea>
+        <button id="copy" class="button primary" type="button">Copy</button>
+      </div>
+      <details>
+        <summary>Transcript before clean-up</summary>
+        <p id="transcript"></p>
+      </details>
+    </section>
+
+    <section class="privacy">
+      <label><input id="save" type="checkbox" checked> Save a copy when I click Copy</label>
+      <p id="privacy">When you click Copy, the raw output, your edited version and the transcript are saved together in this browser only, while your audio and names list are sent to AI Builder Space and its AI providers to make the text and are not stored by this app.</p>
+    </section>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

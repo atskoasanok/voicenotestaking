@@ -1,0 +1,18 @@
+# secrets and private data: never commit
+.env
+.env.*
+!.env.example
+names*.md
+name_table.csv
+memos/
+transcripts/
+edited/
+*.wav
+*.mp3
+*.m4a
+*.webm
+# local environment
+.venv/
+__pycache__/
+.DS_Store
+*.log
