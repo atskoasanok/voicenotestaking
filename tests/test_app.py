@@ -6,8 +6,10 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
+import uuid
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +39,7 @@ class Tests(unittest.TestCase):
         self.web = TestClient(server.app)
         self.heard = "嗯，李雷雷说打开Excel"
         self.sent = {}
+        self.before = self.files()
 
         def engine(path, token, language, terms):
             self.sent.update(token=token, terms=terms)
@@ -46,6 +49,9 @@ class Tests(unittest.TestCase):
         self.enterContext(patch.object(server, "limiter", server.Limiter()))
         self.enterContext(patch.dict(speech.ENGINES, {k: engine for k in speech.ORDER}))
         self.enterContext(patch.object(speech, "api_post", side_effect=lambda *a, **k: self.model(*a, **k)))
+
+    def files(self):
+        return set(Path(tempfile.gettempdir()).glob("note-*"))
 
     def post(self, audio=None, name="a.wav", names=()):
         return self.web.post("/api/notes", files={"audio": (name, wav() if audio is None else audio)},
@@ -100,13 +106,12 @@ class Tests(unittest.TestCase):
         with patch.dict(speech.ENGINES, grok=broken):
             self.assertEqual(self.post().status_code, 200)
         with patch.dict(speech.ENGINES, {k: broken for k in speech.ORDER}):
-            self.assertEqual(self.post().status_code, 502)
+            self.assertIn("Transcription didn't work", self.post().json()["detail"])
 
     def test_nothing_is_left_on_disk(self):
-        import glob, tempfile
-        before = set(glob.glob(tempfile.gettempdir() + "/note-*"))
         self.post()
-        self.assertEqual(set(glob.glob(tempfile.gettempdir() + "/note-*")), before)
+        self.post(b"not audio")
+        self.assertEqual(self.files(), self.before)
 
     def test_interrupted_decoding_is_an_error_not_a_shorter_note(self):
         with patch.object(speech, "DECODE_TIMEOUT", 0):
@@ -140,6 +145,59 @@ class Tests(unittest.TestCase):
                                      headers={"x-forwarded-for": chain}).status_code
             self.assertEqual([send(f"9.9.9.{i}, 1.1.1.1, 7.7.7.7") for i in range(3)], [200, 200, 429])
             self.assertEqual(send("9.9.9.1, 2.2.2.2, 7.7.7.7"), 200)
+
+    def send_pieces(self, data, size=100_000, key=None, order=None):
+        key = key or str(uuid.uuid4())
+        parts = [data[i:i + size] for i in range(0, len(data), size)]
+        codes = [self.web.post(f"/api/pieces/{key}/{i}", content=parts[i]).status_code for i in order or range(len(parts))]
+        return codes, self.web.post("/api/notes", data={"upload": key, "filename": "a.wav", "names": "[]"})
+
+    def test_big_recordings_arrive_in_pieces_and_whole(self):
+        audio, seen = wav(30), []
+        def engine(path, token, language, terms):
+            seen.append(path.read_bytes())
+            return self.heard, 0
+        with patch.dict(speech.ENGINES, grok=engine):
+            codes, r = self.send_pieces(audio)
+        self.assertEqual((set(codes), r.json()["output"], seen), ({200}, "李雷雷说打开 Excel", [audio]))
+        self.assertEqual(self.files(), self.before)
+
+    def test_broken_or_oversized_pieces_are_refused(self):
+        codes, r = self.send_pieces(wav(30), order=[0, 2])
+        self.assertEqual(codes, [200, 409])
+        self.assertEqual(self.send_pieces(wav(1), key="../../etc/x")[1].status_code, 422)
+        self.assertEqual(self.web.post(f"/api/pieces/{uuid.uuid4()}/0", content=b"0" * 1_000_001).status_code, 413)
+        with patch.object(server, "MAX_BYTES", 150_000):
+            self.assertEqual(self.send_pieces(wav(30))[0][:2], [200, 413])
+        self.assertEqual(self.files(), self.before)
+
+    def test_abandoned_pieces_are_deleted(self):
+        up = server.Uploads()
+        for i in range(5):
+            up.add(i, 0, b"x", "same visitor")
+        self.assertEqual(len(up.items), 2)
+        for v in up.items.values():
+            v["touched"] -= up.IDLE + 1
+        up.sweep()
+        self.assertEqual(self.files(), self.before)
+
+    def test_slow_notes_keep_the_connection_alive(self):
+        def slow(*a):
+            time.sleep(0.3)
+            return self.heard, 0
+        with patch.dict(speech.ENGINES, grok=slow), patch.object(server, "HEARTBEAT", 0.05):
+            r = self.post()
+        self.assertTrue(r.text.startswith("   "))
+        self.assertEqual(r.json()["transcript"], self.heard)
+
+    def test_slots_are_freed_after_every_outcome(self):
+        def crash(*a, **k):
+            raise ValueError
+        for _ in range(3):
+            self.post(b"not audio")
+            with patch.object(cleanup, "clean", crash):
+                self.assertIn("went wrong", self.post().json()["detail"])
+        self.assertEqual(self.post().status_code, 200)
 
 
 if __name__ == "__main__":

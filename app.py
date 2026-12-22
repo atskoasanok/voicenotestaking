@@ -11,9 +11,10 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+import uuid
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import cleanup
@@ -21,7 +22,10 @@ import speech
 
 STATIC = Path(__file__).parent / "static"
 MAX_BYTES = 20 * 1024 * 1024
+PIECE_BYTES = 1_000_000
 MAX_SECONDS = 600
+HEARTBEAT = 8  # seconds
+TOO_BIG = "That file is over 20 MB. Try a shorter or compressed recording."
 MAX_NAMES = 300
 EXTENSIONS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm", ".mp4", ".aac"}
 # Anyone can open the site and every note is billed to the owner's key, so use is capped.
@@ -69,7 +73,7 @@ async def guard(request: Request, call_next):
         if not length.isdigit() or "transfer-encoding" in request.headers:
             return JSONResponse({"detail": "The upload has no size."}, 411)
         if int(length) > MAX_BYTES + 200_000:
-            return JSONResponse({"detail": "That file is over 20 MB. Try a shorter or compressed recording."}, 413)
+            return JSONResponse({"detail": TOO_BIG}, 413)
     response = await call_next(request)
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
@@ -101,53 +105,160 @@ def visitor_of(request):
     return chain[-PROXY_HOPS] if 0 < PROXY_HOPS <= len(chain) else request.client.host
 
 
-@app.post("/api/notes")
-def create_note(request: Request, audio: UploadFile = File(...), names: str = Form("[]")):
-    pairs = read_names(names)
-    ext = Path(audio.filename or "").suffix.lower()
-    if ext not in EXTENSIONS:
-        raise HTTPException(415, "Use a WAV, MP3, M4A, MP4, FLAC, OGG, WebM or AAC file.")
-    token = os.getenv("AI_BUILDER_TOKEN", "")
-    if not token:
-        logging.error("AI_BUILDER_TOKEN is not set")
-        raise HTTPException(503, "The service isn't set up yet. Try again later.")
-    if not slots.acquire(timeout=20):
-        raise HTTPException(503, "The service is busy. Wait a moment, then try again.")
+class Uploads:
+    """Recordings that arrive in pieces, because the host's proxy refuses requests over 1 MB."""
+    IDLE, OPEN, PER_VISITOR = 300, 8, 2
+
+    def __init__(self):
+        self.lock, self.items = threading.Lock(), {}
+
+    def add(self, key, index, data, visitor):
+        with self.lock:
+            if index == 0 and key not in self.items:
+                mine = [k for k, v in self.items.items() if v["visitor"] == visitor]
+                if len(mine) >= self.PER_VISITOR:
+                    self._drop(mine[0])
+                if len(self.items) >= self.OPEN:
+                    raise HTTPException(503, "The service is busy. Wait a moment, then try again.")
+                fd, name = tempfile.mkstemp(prefix="note-")
+                os.close(fd)
+                self.items[key] = {"path": Path(name), "size": 0, "next": 0, "visitor": visitor}
+            item = self.items.get(key)
+            if not item or index != item["next"]:
+                raise HTTPException(409, "The upload was interrupted. Try again.")
+            if item["size"] + len(data) > MAX_BYTES:
+                self._drop(key)
+                raise HTTPException(413, TOO_BIG)
+            with item["path"].open("ab") as f:
+                f.write(data)
+            item.update(size=item["size"] + len(data), next=index + 1, touched=time.time())
+        timer = threading.Timer(self.IDLE + 1, self.sweep)
+        timer.daemon = True
+        timer.start()
+
+    def take(self, key):
+        """Hand over the finished file; the caller deletes it."""
+        with self.lock:
+            item = self.items.pop(key, None)
+        if not item:
+            raise HTTPException(409, "The upload was interrupted. Try again.")
+        return item["path"]
+
+    def sweep(self):
+        with self.lock:
+            for key in [k for k, v in self.items.items() if v["touched"] < time.time() - self.IDLE]:
+                self._drop(key)
+
+    def _drop(self, key):
+        self.items.pop(key)["path"].unlink(missing_ok=True)
+
+
+uploads = Uploads()
+
+
+@app.post("/api/pieces/{key}/{index}")
+async def add_piece(key: uuid.UUID, index: int, request: Request):
+    if int(request.headers["content-length"]) > PIECE_BYTES:
+        raise HTTPException(413, "That piece is too big.")
+    uploads.add(key, index, await request.body(), visitor_of(request))
+    return {"ok": True}
+
+
+def check_audio(path):
     try:
-        with tempfile.NamedTemporaryFile(prefix="note-", suffix=ext) as f:
-            size = 0
-            while chunk := audio.file.read(1 << 20):
-                size += len(chunk)
-                if size > MAX_BYTES:
-                    raise HTTPException(413, "That file is over 20 MB. Try a shorter or compressed recording.")
-                f.write(chunk)
-            f.flush()
-            path = Path(f.name)
-            try:
-                seconds, peak = speech.measure(path, MAX_SECONDS + 5)
-            except speech.BadAudio:
-                raise HTTPException(422, "That file can't be read as audio.")
-            if seconds > MAX_SECONDS + 2:
-                raise HTTPException(413, "Recordings can be up to 10 minutes long.")
-            if peak < speech.SILENCE_PEAK:
-                raise HTTPException(422, "No speech was found in the recording.")
-            if not limiter.allow(visitor_of(request)):
-                raise HTTPException(429, "The usage limit has been reached. Try again later.")
-            try:
-                transcript = speech.transcribe(path, token, pairs)
-            except speech.NoSpeech:
-                raise HTTPException(422, "No speech was found in the recording.")
-            except RuntimeError:
-                raise HTTPException(502, "Transcription didn't work this time. Try again.")
-        output = cleanup.clean(transcript, pairs, token)
-    finally:
-        slots.release()
+        seconds, peak = speech.measure(path, MAX_SECONDS + 5)
+    except speech.BadAudio:
+        raise HTTPException(422, "That file can't be read as audio.")
+    if seconds > MAX_SECONDS + 2:
+        raise HTTPException(413, "Recordings can be up to 10 minutes long.")
+    if peak < speech.SILENCE_PEAK:
+        raise HTTPException(422, "No speech was found in the recording.")
+
+
+def write_note(path, token, pairs):
+    try:
+        transcript = speech.transcribe(path, token, pairs)
+    except speech.NoSpeech:
+        return {"detail": "No speech was found in the recording."}
+    except RuntimeError:
+        return {"detail": "Transcription didn't work this time. Try again."}
+    output = cleanup.clean(transcript, pairs, token)
     warning = ""
     if output is None:
         warning = "Clean-up didn't work this time, so this is the transcript as heard."
     elif len(transcript) >= 80 and len("".join(output.split())) < 0.85 * len("".join(transcript.split())):
         warning = "The text is much shorter than the transcript. Check that nothing is missing."
     return {"transcript": transcript, "output": output or transcript, "warning": warning}
+
+
+@app.post("/api/notes")
+def create_note(request: Request, audio: UploadFile | None = File(None), upload: uuid.UUID | None = Form(None),
+                filename: str = Form(""), names: str = Form("[]")):
+    """Audio comes as one file, or as the `upload` id of pieces already sent.
+
+    A long note can take a minute, and proxies drop connections that stay quiet. So the reply starts at once and
+    sends a space every few seconds, which JSON allows, until the result is ready. A failure after that point comes
+    as {"detail": ...} with status 200.
+    """
+    path = uploads.take(upload) if upload else None
+    working = False  # once True, the worker frees the slot and deletes the file
+    has_slot = False
+    try:
+        pairs = read_names(names)
+        ext = Path(filename if upload else (audio.filename or "") if audio else "").suffix.lower()
+        if ext not in EXTENSIONS:
+            raise HTTPException(415, "Use a WAV, MP3, M4A, MP4, FLAC, OGG, WebM or AAC file.")
+        token = os.getenv("AI_BUILDER_TOKEN", "")
+        if not token:
+            logging.error("AI_BUILDER_TOKEN is not set")
+            raise HTTPException(503, "The service isn't set up yet. Try again later.")
+        has_slot = slots.acquire(timeout=20)
+        if not has_slot:
+            raise HTTPException(503, "The service is busy. Wait a moment, then try again.")
+        if path:
+            path = path.rename(path.with_suffix(ext))
+        else:
+            fd, name = tempfile.mkstemp(prefix="note-", suffix=ext)
+            path, size = Path(name), 0
+            with os.fdopen(fd, "wb") as f:
+                while chunk := audio.file.read(1 << 20):
+                    size += len(chunk)
+                    if size > MAX_BYTES:
+                        raise HTTPException(413, TOO_BIG)
+                    f.write(chunk)
+        check_audio(path)
+        if not limiter.allow(visitor_of(request)):
+            raise HTTPException(429, "The usage limit has been reached. Try again later.")
+
+        result = {"detail": "Something went wrong. Try again."}
+
+        def work():
+            try:
+                result_now = write_note(path, token, pairs)
+                result.clear()
+                result.update(result_now)
+            except Exception as e:
+                logging.error("note failed: %s", type(e).__name__)
+            finally:
+                path.unlink(missing_ok=True)
+                slots.release()
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        working = True
+    finally:
+        if not working:
+            if path:
+                path.unlink(missing_ok=True)
+            if has_slot:
+                slots.release()
+
+    def reply():
+        while worker.is_alive():
+            worker.join(HEARTBEAT)
+            if worker.is_alive():
+                yield " "
+        yield json.dumps(result, ensure_ascii=False)
+    return StreamingResponse(reply(), media_type="application/json")
 
 
 @app.get("/health")

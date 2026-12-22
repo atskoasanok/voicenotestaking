@@ -3,7 +3,8 @@
 Record or upload a voice note and get back tidy text that is still in your own words.
 
 ## How it works
-1. The browser sends the audio and your names list to `POST /api/notes`.
+1. The browser sends the audio and your names list to `POST /api/notes`. Audio over 800 KB goes first, in pieces, to
+   `/api/pieces`, because the host refuses requests over 1 MB.
 2. `speech.py` transcribes the audio, falling back to another speech engine if one fails.
 3. `cleanup.py` tidies the transcript by the rules in `skill.md`, then applies your names list.
 4. The page shows the result in an editable box. **Copy** also saves the raw output and your edited

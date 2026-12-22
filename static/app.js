@@ -1,7 +1,7 @@
 import { namesText, parseNames, savePair, savingOn, setSaving } from "./store.js";
 
 const $ = (id) => document.getElementById(id);
-const MAX_SECONDS = 600, MAX_BYTES = 20 * 1024 * 1024;
+const MAX_SECONDS = 600, MAX_BYTES = 20 * 1024 * 1024, PIECE_BYTES = 800_000;
 let recorder = null, note = null, lastAudio = null, busy = false, startedAt = 0, frame = 0, audioContext = null;
 
 const say = (text, isError = false) => {
@@ -82,6 +82,16 @@ function drawMeter(analyser) {
 }
 
 // ---------- processing ----------
+async function post(url, body) {
+  const response = await fetch(url, { method: "POST", body });
+  const data = await response.json().catch(() => ({}));
+  // A note that fails partway arrives as { detail } with status 200.
+  if (!response.ok || data.detail) {
+    throw new Error(typeof data.detail === "string" ? data.detail : "Something went wrong. Try again.");
+  }
+  return data;
+}
+
 async function send(blob, filename) {
   if (blob.size > MAX_BYTES) return say("That file is over 20 MB. Try a shorter or compressed recording.", true);
   lastAudio = [blob, filename];
@@ -89,12 +99,22 @@ async function send(blob, filename) {
   setBusy(true);
   say("Transcribing and tidying up…");
   const form = new FormData();
-  form.append("audio", blob, filename);
   form.append("names", JSON.stringify(parseNames(namesText()).names));
   try {
-    const response = await fetch("/api/notes", { method: "POST", body: form });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Something went wrong. Try again.");
+    if (blob.size <= PIECE_BYTES) {
+      form.append("audio", blob, filename);
+    } else {
+      // The host refuses requests over 1 MB, so bigger recordings go up in pieces.
+      const id = crypto.randomUUID();
+      for (let i = 0; i * PIECE_BYTES < blob.size; i++) {
+        say(`Uploading… ${Math.round((100 * i * PIECE_BYTES) / blob.size)}%`);
+        await post(`/api/pieces/${id}/${i}`, blob.slice(i * PIECE_BYTES, (i + 1) * PIECE_BYTES));
+      }
+      form.append("upload", id);
+      form.append("filename", filename);
+      say("Transcribing and tidying up…");
+    }
+    const data = await post("/api/notes", form);
     note = { id: crypto.randomUUID(), created_at: new Date().toISOString(), ...data };
     $("output").value = data.output;
     $("transcript").textContent = data.transcript;
